@@ -1,0 +1,145 @@
+clc;
+clear;
+close all;
+
+fprintf('Memuat model yang sudah dilatih (EEG_CNN_2D_Model.mat)...\n');
+if ~exist('EEG_CNN_2D_Model.mat', 'file')
+    error('File model EEG_CNN_2D_Model.mat tidak ditemukan. Latih model terlebih dahulu.');
+end
+
+try
+    modelData = load('EEG_CNN_2D_Model.mat');
+    net_2d = modelData.net_2d;
+    WINDOW_SAMPLES = modelData.WINDOW_SAMPLES;
+    Fs = modelData.Fs;
+    IMG_SIZE = modelData.IMG_SIZE;
+catch ME
+    error('Gagal memuat variabel dari EEG_CNN_2D_Model.mat. Pastikan file tidak korup. Error: %s', ME.message);
+end
+
+POOR_SIGNAL_THRESHOLD = 10;
+STEP_SAMPLES = Fs * 0.5;
+fprintf('Model dan parameter berhasil dimuat.\n');
+
+dataUjiFolder = 'DataUji';
+if ~exist(dataUjiFolder, 'dir')
+    error('Folder %s tidak ditemukan. Pastikan Anda menjalankan skrip ini di direktori yang benar.', dataUjiFolder);
+end
+fprintf('Membaca file dari %s...\n', dataUjiFolder);
+
+NormalFiles = dir(fullfile(dataUjiFolder, 'Normal_*.csv'));
+TakutFiles = dir(fullfile(dataUjiFolder, 'Takut_*.csv')); 
+% --- ---------------- ---
+
+AllTestFiles = [NormalFiles; TakutFiles];
+numTestFiles = length(AllTestFiles);
+if numTestFiles == 0
+    error('Tidak ada file CSV (Normal_.csv atau Takut_.csv) yang ditemukan di folder %s.', dataUjiFolder);
+end
+fprintf('Ditemukan %d file uji.\n', numTestFiles);
+
+allTrueLabels = categorical([]);
+allPredLabels = categorical([]);
+fprintf('\nMemulai evaluasi...\n');
+
+for i = 1:numTestFiles
+    currentFile = AllTestFiles(i);
+    filePath = fullfile(currentFile.folder, currentFile.name);
+    
+    if contains(currentFile.name, 'Normal', 'IgnoreCase', true)
+        trueLabel = categorical("Normal");
+    else
+        trueLabel = categorical("Takut"); 
+    end
+    
+    fprintf('Mengevaluasi file: %s (Asli: %s)\n', currentFile.name, string(trueLabel));
+    
+    try
+        % ================================================================
+        % MULAI: runCNNPrediction (App)
+        % ================================================================
+        T = readtable(filePath);
+        if ~ismember('eegRawValueVolts', T.Properties.VariableNames) || ~ismember('poorSignal', T.Properties.VariableNames)
+            warning('File CSV tidak berisi kolom "eegRawValueVolts" atau "poorSignal". Melewati file ini.');
+            continue;
+        end
+        
+        RawEEG = T.eegRawValueVolts;
+        PoorSignal = T.poorSignal;
+        
+        if length(RawEEG) < WINDOW_SAMPLES
+             warning('Data sinyal tidak mencukupi. Melewati file ini.');
+             continue;
+        end
+        
+        predictions = []; % Reset untuk file ini
+        
+        % Loop Windowing (Geser Jendela) di seluruh sinyal RAW
+        for start_idx = 1 : STEP_SAMPLES : (length(RawEEG) - WINDOW_SAMPLES)
+            end_idx = start_idx + WINDOW_SAMPLES - 1;
+            
+            % Cek kebersihan jendela
+            window_poor = PoorSignal(start_idx : end_idx);
+            if any(window_poor > POOR_SIGNAL_THRESHOLD)
+                continue; % Lewati jendela kotor
+            end
+            
+            % Jendela bersih, ambil sinyalnya
+            window_signal = RawEEG(start_idx : end_idx);
+            
+            % Konversi 1D ke 2D (SAMA PERSIS DENGAN PELATIHAN)
+            [s, ~, ~] = spectrogram(window_signal, kaiser(128, 5), 120, 128, Fs, 'yaxis');
+            img = log(abs(s) + 1e-6);
+            img = mat2gray(img);
+            img_resized = imresize(img, IMG_SIZE);
+            
+            % Prediksi
+            prediction = classify(net_2d, img_resized);
+            predictions = [predictions; prediction];
+        end
+        
+        if isempty(predictions)
+            warning('   -> Gagal prediksi. Tidak ada jendela bersih ditemukan. Melewati.');
+            continue;
+        end
+        
+        % Ambil Suara Terbanyak (Majority Vote)
+        filePrediction = mode(predictions);
+        % ================================================================
+        % SELESAI: Logika dari runCNNPrediction (App)
+        % ================================================================
+        
+        % Simpan hasil
+        allTrueLabels = [allTrueLabels; trueLabel];
+        allPredLabels = [allPredLabels; filePrediction];
+        
+        if filePrediction == trueLabel
+            fprintf('   -> Prediksi: %s. (BENAR)\n', filePrediction);
+        else
+            fprintf('   -> Prediksi: %s. (SALAH)\n', filePrediction);
+        end
+        
+    catch ME
+        warning('   -> Gagal memproses file %s: %s. Melewati.', currentFile.name, ME.message);
+    end
+end
+%% ========================================================================
+%  TAMPILAN HASIL AKURASI
+%  ========================================================================
+fprintf('\n--- Evaluasi Selesai ---\n');
+numFilesSuccessfullyPredicted = length(allPredLabels);
+if numFilesSuccessfullyPredicted == 0
+    error('Tidak ada file yang berhasil dievaluasi. Periksa file di DataUji atau parameter.');
+end
+% Hitung akurasi
+correctPredictions = sum(allTrueLabels == allPredLabels);
+FinalAccuracy = correctPredictions / numFilesSuccessfullyPredicted;
+% Tampilkan Confusion Matrix
+figure;
+confusionchart(allTrueLabels, allPredLabels);
+title(sprintf('Confusion Matrix (Folder DataUji - %d Files)', numFilesSuccessfullyPredicted));
+% Tampilkan hasil akhir di Command Window
+disp('========================================');
+disp('✅ Evaluasi pada DataUji Selesai');
+fprintf('Akurasi Final: %.2f%% (%d dari %d file)\n', FinalAccuracy * 100, correctPredictions, numFilesSuccessfullyPredicted);
+disp('========================================');
